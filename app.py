@@ -3,15 +3,16 @@ import os
 import streamlit as st
 
 # Load API credentials
+import os
+import streamlit as st
+
 for key in [
     "CLOUDFLARE_ACCOUNT_ID",
     "CLOUDFLARE_API_TOKEN",
     "GROQ_API_KEY"
 ]:
-    try:
+    if key in st.secrets:
         os.environ[key] = st.secrets[key]
-    except Exception:
-        pass
 
 import rag_backend
 
