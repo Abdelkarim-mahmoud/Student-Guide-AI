@@ -332,21 +332,31 @@ def retrieve_context(inputs):
 
     if history_text.strip():
 
-        rewrite_prompt = f"""
-Convert the user's latest question into a standalone search query.
+       rewrite_prompt = f"""
+You are a multilingual query rewriting assistant.
 
-Conversation:
+Your task is to rewrite the user's latest question into a
+standalone search query using the conversation history.
+
+IMPORTANT RULES:
+1. Understand Arabic, English, and mixed Arabic-English.
+2. If the latest question is in Arabic, keep the rewritten
+   question in Arabic.
+3. If the latest question is in English, keep it in English.
+4. Resolve pronouns and references using conversation history.
+5. Never lose the original meaning or technical terms.
+6. Do not answer the question.
+7. Return ONLY the rewritten standalone question.
+
+Conversation History:
 {history_text}
 
-Latest question:
+Latest User Question:
 {question}
 
-Return only the standalone question.
+Standalone Search Query:
 """
-
-        retrieval_question = call_cloudflare(
-            rewrite_prompt
-        ).strip()
+retrieval_question = call_cloudflare(rewrite_prompt).strip()
 
     question_match = re.search(
         r"(?:question|q)\s*(?:number\s*)?(\d+)",
