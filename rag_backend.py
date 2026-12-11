@@ -5,7 +5,7 @@ import requests
 import json
 
 from pathlib import Path
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 from rank_bm25 import BM25Okapi
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -26,9 +26,8 @@ def validate_answer(raw_answer):
         data = raw_answer
 
     else:
-        raw_answer = raw_answer.strip()
+        raw_answer = str(raw_answer).strip()
 
-        # Remove Markdown code fences if present
         raw_answer = re.sub(
             r"^```(?:json)?\s*|\s*```$",
             "",
@@ -55,6 +54,31 @@ def validate_answer(raw_answer):
         raise ValueError("The generated answer is empty.")
 
     return validated.answer.strip()
+
+
+# ==========================================
+# REMOVE UNWANTED CJK CHARACTERS
+# ==========================================
+
+def clean_model_text(text):
+
+    if not isinstance(text, str):
+        return ""
+
+    # Remove Chinese, Japanese, and Korean characters
+    text = re.sub(
+        r"[\u3400-\u4DBF\u4E00-\u9FFF"
+        r"\uF900-\uFAFF\u3040-\u30FF"
+        r"\uAC00-\uD7AF]",
+        "",
+        text
+    )
+
+    # Clean extra spaces
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
 
 
 # ==========================================
@@ -154,7 +178,12 @@ print("ChromaDB loaded:", stored_count)
 # ==========================================
 
 def tokenize_text(text):
-    return re.findall(r"\w+", text.lower(), flags=re.UNICODE)
+
+    return re.findall(
+        r"\w+",
+        text.lower(),
+        flags=re.UNICODE
+    )
 
 
 bm25_corpus = [
@@ -185,6 +214,7 @@ def bm25_search(query, k=10):
     results = []
 
     for idx in top_indices:
+
         results.append({
             "text": chunks[idx]["text"],
             "metadata": chunks[idx]["metadata"],
@@ -233,7 +263,8 @@ def hybrid_search(
     documents = {}
 
     for rank, (doc, distance) in enumerate(
-        semantic_results, start=1
+        semantic_results,
+        start=1
     ):
 
         key = get_document_key(
@@ -252,7 +283,8 @@ def hybrid_search(
         }
 
     for rank, result in enumerate(
-        keyword_results, start=1
+        keyword_results,
+        start=1
     ):
 
         key = get_document_key(
@@ -265,6 +297,7 @@ def hybrid_search(
         )
 
         if key not in documents:
+
             documents[key] = {
                 "text": result["text"],
                 "metadata": result["metadata"],
@@ -328,18 +361,21 @@ def call_cloudflare(
     answer = result.get("response")
 
     if isinstance(answer, dict):
-        answer = json.dumps(answer)
+        answer = json.dumps(answer, ensure_ascii=False)
 
     if not answer:
+
         choices = result.get("choices", [])
 
         if choices:
-            answer = choices[0].get("message", {}).get("content")
+            answer = choices[0].get(
+                "message", {}
+            ).get("content")
 
-    if not answer or not answer.strip():
+    if not answer or not str(answer).strip():
         raise ValueError("Cloudflare returned an empty response.")
 
-    return answer.strip()
+    return str(answer).strip()
 
 
 # ==========================================
@@ -394,7 +430,7 @@ def call_groq(
 
 
 # ==========================================
-# 11. RETRIEVE CONTEXT + MEMORY
+# 11. RETRIEVE CONTEXT + IMPROVED MEMORY
 # ==========================================
 
 def retrieve_context(inputs):
@@ -405,40 +441,130 @@ def retrieve_context(inputs):
     history_text = ""
 
     for message in history[-5:]:
+
+        role = message.get("role", "user")
+        content = message.get("content", "")
+
         history_text += (
-            f"{message['role']}: {message['content']}\n"
+            f"{role}: {content}\n"
         )
 
     retrieval_question = question
 
+    # --------------------------------------
+    # QUERY REWRITING FOR ARABIC + ENGLISH
+    # --------------------------------------
+
     if history_text.strip():
 
-        rewrite_prompt = f"""
-You are a multilingual query rewriting assistant.
+        rewrite_system = """
+You are a multilingual search-query rewriting assistant.
 
-Your task is to rewrite the user's latest question into a
-standalone search query using the conversation history.
+Your ONLY task is to rewrite the latest user question
+as a standalone search query using the conversation history.
 
-IMPORTANT RULES:
-1. Understand Arabic, English, and mixed Arabic-English.
-2. If the latest question is in Arabic, keep the rewritten
-   question in Arabic.
-3. If the latest question is in English, keep it in English.
-4. Resolve pronouns and references using conversation history.
-5. Never lose the original meaning or technical terms.
-6. Do not answer the question.
-7. Return ONLY the rewritten standalone question.
+STRICT RULES:
 
-Conversation History:
-{history_text}
+1. Understand Arabic, Egyptian Arabic, English,
+   and Arabic-English mixed conversations.
 
-Latest User Question:
-{question}
+2. Resolve all pronouns and references using the history.
 
-Standalone Search Query:
+3. Preserve the original topic and technical terms.
+
+4. If the latest question is Arabic, the rewritten query
+   MUST remain Arabic.
+
+5. If the latest question is English, the rewritten query
+   MUST remain English.
+
+6. Do not translate the question into another language.
+
+7. Do not answer the question.
+
+8. Do not add information that is not present in the history.
+
+9. Return ONLY one standalone search query.
+
+10. Never output Chinese, Japanese, or Korean characters.
+
+ARABIC EXAMPLES:
+
+History:
+User: ما هو تعلم الآلة؟
+Assistant: تعلم الآلة هو أحد مجالات الذكاء الاصطناعي.
+
+Latest question:
+اذكر أنواعه.
+
+Correct rewritten query:
+ما هي أنواع تعلم الآلة؟
+
+History:
+User: ما هو التعلم العميق؟
+Assistant: التعلم العميق يعتمد على الشبكات العصبية متعددة الطبقات.
+
+Latest question:
+ما مميزاته؟
+
+Correct rewritten query:
+ما هي مميزات التعلم العميق؟
+
+History:
+User: What is Machine Learning?
+Assistant: Machine Learning allows systems to learn from data.
+
+Latest question:
+What are its types?
+
+Correct rewritten query:
+What are the types of Machine Learning?
 """
 
-        retrieval_question = call_cloudflare(rewrite_prompt).strip()
+        rewrite_human = f"""
+CONVERSATION HISTORY:
+
+{history_text}
+
+LATEST USER QUESTION:
+
+{question}
+
+Rewrite the latest question as one standalone search query.
+Return only the rewritten query.
+"""
+
+        try:
+
+            rewritten = call_cloudflare(
+                system_message=rewrite_system,
+                human_message=rewrite_human
+            )
+
+            rewritten = clean_model_text(rewritten)
+
+            # Remove quotation marks around the query
+            rewritten = rewritten.strip("\"'` \n")
+
+            # Avoid using empty or invalid rewrites
+            if rewritten and len(rewritten) > 2:
+
+                retrieval_question = rewritten
+
+            else:
+
+                retrieval_question = question
+
+        except Exception as rewrite_error:
+
+            print("Query rewriting failed:", str(rewrite_error))
+
+            # Keep original question if rewriting fails
+            retrieval_question = question
+
+    # --------------------------------------
+    # DIRECT ORAL QUESTION LOOKUP
+    # --------------------------------------
 
     question_match = re.search(
         r"(?:question|q)\s*(?:number\s*)?(\d+)",
@@ -447,6 +573,7 @@ Standalone Search Query:
     )
 
     if question_match is None:
+
         question_match = re.search(
             r"(?:question|q)\s*(?:number\s*)?(\d+)",
             retrieval_question,
@@ -479,14 +606,25 @@ Standalone Search Query:
 
                     break
 
+    # --------------------------------------
+    # HYBRID RETRIEVAL
+    # --------------------------------------
+
     if direct_oral_docs:
+
         results = direct_oral_docs
+
     else:
+
         results = hybrid_search(
             retrieval_question,
             k=RETRIEVAL_K,
             fetch_k=FETCH_K
         )
+
+    # --------------------------------------
+    # RETRIEVAL DIAGNOSTICS
+    # --------------------------------------
 
     print("\n--- SEMANTIC SCORE DIAGNOSTIC ---")
 
@@ -534,6 +672,7 @@ def generate_answer(inputs):
     chat_history = inputs.get("chat_history", "")
 
     if inputs.get("no_relevant_context", False):
+
         return {
             "answer": FALLBACK_MESSAGE,
             "sources": []
@@ -566,11 +705,15 @@ STRICT RULES:
 4. If the context does not contain enough information to answer,
    use exactly this answer:
    "{FALLBACK_MESSAGE}"
-5. Answer in the same language as the user's question.
-6. Give a clear and direct answer.
-7. Use conversation history only to understand the user's intent.
+5. Answer in the same language as the user's latest question.
+6. If the user asks in Arabic, answer in clear Arabic.
+7. If the user asks in English, answer in English.
+8. Give a clear and direct answer.
+9. Use conversation history only to understand the user's intent.
    It is NOT a source of factual information.
-8. Do not treat previous assistant answers as university materials.
+10. Do not treat previous assistant answers as university materials.
+11. Never output Chinese, Japanese, or Korean characters.
+12. Do not include unrelated languages or strange symbols.
 
 OUTPUT FORMAT:
 
@@ -636,11 +779,29 @@ Answer using only the provided context.
                 "sources": []
             }
 
-    if FALLBACK_MESSAGE.lower() in answer.lower():
+    # --------------------------------------
+    # REMOVE UNWANTED CJK FROM FINAL ANSWER
+    # --------------------------------------
+
+    answer = clean_model_text(answer)
+
+    if not answer:
+
         return {
             "answer": FALLBACK_MESSAGE,
             "sources": []
         }
+
+    if FALLBACK_MESSAGE.lower() in answer.lower():
+
+        return {
+            "answer": FALLBACK_MESSAGE,
+            "sources": []
+        }
+
+    # --------------------------------------
+    # EXTRACT SOURCES
+    # --------------------------------------
 
     sources = []
     seen_sources = set()
@@ -686,6 +847,7 @@ rag_chain = (
 def ask_university_assistant(question, chat_history=None):
 
     if not question or not question.strip():
+
         return {
             "answer": "Please enter a valid question.",
             "sources": []
