@@ -1,14 +1,60 @@
-
 import os
 import re
 import pickle
 import requests
+import json
 
 from pathlib import Path
+from pydantic import BaseModel, ValidationError
 from rank_bm25 import BM25Okapi
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.runnables import RunnableLambda
+
+
+# ==========================================
+# PYDANTIC OUTPUT MODEL
+# ==========================================
+
+class AnswerOutput(BaseModel):
+    answer: str
+
+
+def validate_answer(raw_answer):
+
+    if isinstance(raw_answer, dict):
+        data = raw_answer
+
+    else:
+        raw_answer = raw_answer.strip()
+
+        # Remove Markdown code fences if present
+        raw_answer = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            raw_answer,
+            flags=re.IGNORECASE
+        ).strip()
+
+        try:
+            data = json.loads(raw_answer)
+
+        except json.JSONDecodeError:
+
+            start = raw_answer.find("{")
+            end = raw_answer.rfind("}")
+
+            if start == -1 or end == -1:
+                raise ValueError("Invalid JSON response.")
+
+            data = json.loads(raw_answer[start:end + 1])
+
+    validated = AnswerOutput(**data)
+
+    if not validated.answer.strip():
+        raise ValueError("The generated answer is empty.")
+
+    return validated.answer.strip()
 
 
 # ==========================================
@@ -247,25 +293,48 @@ def hybrid_search(
 # 9. CLOUDFLARE API
 # ==========================================
 
-def call_cloudflare(prompt):
+def call_cloudflare(
+    prompt=None,
+    system_message=None,
+    human_message=None
+):
 
     if not CLOUDFLARE_API_TOKEN or not CLOUDFLARE_ACCOUNT_ID:
         raise ValueError("Cloudflare credentials are missing.")
 
+    if system_message is not None and human_message is not None:
+
+        messages = [
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": human_message}
+        ]
+
+    else:
+
+        messages = [
+            {"role": "user", "content": prompt}
+        ]
+
     response = requests.post(
         API_URL,
         headers=headers,
-        json={
-            "messages": [
-                {"role": "user", "content": prompt}
-            ]
-        },
+        json={"messages": messages},
         timeout=120
     )
 
     response.raise_for_status()
 
-    answer = response.json()["result"]["response"]
+    result = response.json()["result"]
+    answer = result.get("response")
+
+    if isinstance(answer, dict):
+        answer = json.dumps(answer)
+
+    if not answer:
+        choices = result.get("choices", [])
+
+        if choices:
+            answer = choices[0].get("message", {}).get("content")
 
     if not answer or not answer.strip():
         raise ValueError("Cloudflare returned an empty response.")
@@ -277,19 +346,31 @@ def call_cloudflare(prompt):
 # 10. GROQ BACKUP API
 # ==========================================
 
-def call_groq(prompt):
+def call_groq(
+    prompt=None,
+    system_message=None,
+    human_message=None
+):
 
     if not GROQ_API_KEY:
         raise ValueError("Groq API key is missing.")
 
+    if system_message is not None and human_message is not None:
+
+        messages = [
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": human_message}
+        ]
+
+    else:
+
+        messages = [
+            {"role": "user", "content": prompt}
+        ]
+
     payload = {
         "model": GROQ_MODEL,
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
+        "messages": messages,
         "temperature": 0.2,
         "max_tokens": 1200
     }
@@ -332,7 +413,7 @@ def retrieve_context(inputs):
 
     if history_text.strip():
 
-       rewrite_prompt = f"""
+        rewrite_prompt = f"""
 You are a multilingual query rewriting assistant.
 
 Your task is to rewrite the user's latest question into a
@@ -356,7 +437,8 @@ Latest User Question:
 
 Standalone Search Query:
 """
-retrieval_question = call_cloudflare(rewrite_prompt).strip()
+
+        retrieval_question = call_cloudflare(rewrite_prompt).strip()
 
     question_match = re.search(
         r"(?:question|q)\s*(?:number\s*)?(\d+)",
@@ -473,7 +555,7 @@ Content:
 --------------------
 """
 
-    prompt = f"""
+    system_message = f"""
 You are Student Guide AI, a university materials assistant.
 
 STRICT RULES:
@@ -482,7 +564,7 @@ STRICT RULES:
 2. Do not use outside knowledge or information from your general training.
 3. Do not invent facts, examples, numbers, or explanations.
 4. If the context does not contain enough information to answer,
-   respond with exactly:
+   use exactly this answer:
    "{FALLBACK_MESSAGE}"
 5. Answer in the same language as the user's question.
 6. Give a clear and direct answer.
@@ -490,6 +572,18 @@ STRICT RULES:
    It is NOT a source of factual information.
 8. Do not treat previous assistant answers as university materials.
 
+OUTPUT FORMAT:
+
+Return ONLY a valid JSON object in this exact structure:
+
+{{
+    "answer": "Your answer here"
+}}
+
+Do not add Markdown formatting or text outside the JSON object.
+"""
+
+    human_message = f"""
 CONVERSATION HISTORY:
 {chat_history}
 
@@ -504,7 +598,13 @@ Answer using only the provided context.
 
     try:
 
-        answer = call_cloudflare(prompt)
+        raw_answer = call_cloudflare(
+            system_message=system_message,
+            human_message=human_message
+        )
+
+        answer = validate_answer(raw_answer)
+
         print("Generation Model: Cloudflare Llama 3.3 70B")
 
     except Exception as cloudflare_error:
@@ -514,7 +614,12 @@ Answer using only the provided context.
 
         try:
 
-            answer = call_groq(prompt)
+            raw_answer = call_groq(
+                system_message=system_message,
+                human_message=human_message
+            )
+
+            answer = validate_answer(raw_answer)
 
             print("Generation Model: Groq Qwen 3.8 27B")
             print("Fallback Status: SUCCESS")
